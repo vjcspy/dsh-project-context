@@ -144,6 +144,11 @@ const RENDERED_CAPABILITIES = ['agents', 'rules', 'commands'] as const
  * Read the effective pre-mount tool-name universe for one Agent scope. A
  * scoped tool silently shadows a global one, so a generated name must be
  * checked against what the Agent can already see.
+ *
+ * Best-effort since `dsh-v0.3.0-rc.4`: `getAll` lists the entries of the root
+ * the Agent selects, so a native root yields the registrations, a PTC root only
+ * `run_code`, and no root throws — which the fail-open catch turns into "no
+ * known names". A same-scope duplicate is still refused by the registration.
  * @param agent - the Agent whose scope is inspected.
  * @returns every visible tool name, or an empty set when `tools` is unavailable.
  */
@@ -151,10 +156,23 @@ function visibleToolNames(agent: Agent): ReadonlySet<string> {
   const tools = agent.ctx.get('tools')
   if (tools === undefined) return new Set()
   try {
-    return new Set(tools.schemas(agent).map(schema => schema.name))
+    return new Set(tools.getAll(agent).map(tool => tool.name))
   } catch {
     return new Set()
   }
+}
+
+/**
+ * Whether an error is the tool registry's "no root selected" refusal.
+ *
+ * Matched by name rather than `instanceof`: the class lives in
+ * `@deepseek-ai/dsh-tools`, which this module imports for types only, and a
+ * second module instance of that package would defeat an identity check.
+ * @param error - the caught value.
+ * @returns true for a `ToolRegistryUnavailableError`.
+ */
+function isToolRegistryUnavailable(error: unknown): boolean {
+  return error instanceof Error && error.name === 'ToolRegistryUnavailableError'
 }
 
 /**
@@ -440,8 +458,18 @@ export function apply(ctx: Context, config: Config = {}): void {
         const fiber = agent.ctx.inject([...ToolSubagent.inject, 'agentPresets'], (runtimeCtx) => {
           // Final pre-mount guard, evaluated at the moment of registration:
           // shadowing is a VALID registration, so it cannot be caught by a
-          // transactional rollback and must be prevented here.
-          if (runtimeCtx.tools.get(resolved.toolName, agent) !== undefined) {
+          // transactional rollback and must be prevented here. Best-effort on
+          // rc.4: `get` reads the Agent's selected root, so a native root keeps
+          // the refusal, while a PTC root (which offers only `run_code`) or no
+          // root at all cannot see the bindings and does not block.
+          let existing: unknown
+          try {
+            existing = runtimeCtx.tools.get(resolved.toolName, agent)
+          } catch (error: unknown) {
+            if (!isToolRegistryUnavailable(error)) throw error
+            existing = undefined
+          }
+          if (existing !== undefined) {
             ctx.logger.warn(
               `dsh-project-context: skipped ${resolved.path} — tool "${resolved.toolName}" already exists in this Agent's scope`,
             )
@@ -798,7 +826,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // `statuses()` is a CACHE: it is assigned only at the end of a pass, and a
   // pass runs only on a settings commit. A server that connected once and dies
   // later therefore keeps reporting `mounted` forever. This loop is the only
-  // periodic caller: it re-derives liveness from the LIVE tool registry, tries
+  // periodic caller: it re-derives liveness from each mount's status handle, tries
   // to reconnect whatever is down, and only then tells the operator — once per
   // outage, cleared on recovery.
   const health = createHealthLoop({
@@ -865,6 +893,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         const dispose = webCtx.webServer.register({
           kind: 'exact',
           path: MCP_HEALTH_ROUTE,
+          // Pinned, not inherited: the only caller is this plugin's own
+          // same-origin script inside the authenticated page, which carries the
+          // session cookie, so nothing needs anonymous access (rc.4 defaults a
+          // raw route to `required`; stating it keeps a later default change
+          // from exposing it through a public tunnel).
+          auth: 'required',
           handler: (_req, res) => {
             try {
               res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })

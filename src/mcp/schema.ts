@@ -235,6 +235,11 @@ export function resolveMcpServer(entry: McpServerEntryResolved): McpClientConfig
     // at `dsh-v0.2.2-rc.3`), so this mount's lifecycle is unchanged.
     closeTimeoutMs: 5_000,
     expandTemplates: false,
+    // Required since `dsh-v0.3.0-rc.4`; both are the client's own schema
+    // defaults (`packages/mcp/mcp-client/src/config.ts:67-68,85-86`), so every
+    // tool still registers eagerly and the health handle's `toolCount` counts them.
+    toolLoading: 'eager' as const,
+    catalogDescriptionMaxLength: 160,
     // Always soft: a server that is down must not veto plugin activation, and
     // the mount path reports the failure through its own state instead.
     failOnStartupError: false,

@@ -38,7 +38,7 @@ export interface McpServerSection {
 /** One entry's rendered state, computed by the host half. */
 export interface McpServerStatusView {
   readonly serverName: string
-  readonly state: 'mounted' | 'empty' | 'disabled' | 'conflict' | 'invalid' | 'failed'
+  readonly state: 'mounted' | 'empty' | 'disabled' | 'invalid' | 'failed'
   readonly reason?: string
 }
 
@@ -354,7 +354,6 @@ function stateKey(state: McpServerStatusView['state']): LocaleKey {
     case 'mounted': return 'stateMounted'
     case 'empty': return 'stateEmpty'
     case 'disabled': return 'stateDisabled'
-    case 'conflict': return 'stateConflict'
     case 'invalid': return 'stateInvalid'
     case 'failed': return 'stateFailed'
   }

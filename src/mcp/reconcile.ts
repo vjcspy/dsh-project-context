@@ -15,14 +15,15 @@ import type { McpServerEntry } from './types.ts'
 import type { McpServerConfig } from './runtime.ts'
 
 /**
- * What the card renders for one entry. `mounted` is the mount path's own
- * belief, never a claim that the server answers: the MCP client exposes no
- * connection state, so a mount that failed to connect still reports `mounted`
- * unless the registry shows the namespace stayed empty, which is reported as
- * `empty` — the silent-failure symptom `failOnStartupError: false` hides. A
- * tool collision reports `conflict` even though nothing was mounted.
+ * What the card renders for one entry. `mounted` means the instance activated
+ * and its status handle reports a connected generation with tools; `empty`
+ * means it activated (`ready`) but is not connected or registered no tool, the
+ * silent-failure symptom `failOnStartupError: false` hides. A foreign
+ * registration in the server's namespace has no state of its own: on rc.4
+ * `ctx.tools.register` refuses a same-scope duplicate and rolls the whole
+ * generation back, so that server simply never connects and reports `empty`.
  */
-export type McpServerState = 'mounted' | 'empty' | 'disabled' | 'conflict' | 'invalid' | 'failed'
+export type McpServerState = 'mounted' | 'empty' | 'disabled' | 'invalid' | 'failed'
 
 /** The observed state of one managed server after a reconcile pass. */
 export interface McpServerStatus {
@@ -32,7 +33,7 @@ export interface McpServerStatus {
   readonly serverName: string
   /** What the card renders. */
   readonly state: McpServerState
-  /** Human-readable cause for `conflict`, `invalid`, and `failed`. */
+  /** Human-readable cause for `invalid` and `failed`. */
   readonly reason?: string
 }
 
@@ -47,22 +48,12 @@ export interface ReconcileInput {
   readonly entries: readonly McpServerEntry[]
   /** `serverName` → the config currently mounted for it. */
   readonly mounted: ReadonlyMap<string, McpServerConfig>
-  /**
-   * Every live tool name, for conflict detection.
-   *
-   * Read from the tool registry, never from a patch file: a `serverName` can
-   * arrive from a bundle patch, a profile patch row, or another runtime mount,
-   * and a file reader sees none of the runtime ones. A name that is ALREADY
-   * owned by a mounted server of ours is not a conflict — the plan unmounts it
-   * before mounting its replacement.
-   */
-  readonly toolNames: ReadonlySet<string>
   /** Per-`serverName` refusals raised by the mount path on this pass or an earlier one. */
   readonly failures?: ReadonlyMap<string, string>
   /**
-   * `serverName`s that are mounted but whose tool namespace is still empty
-   * after the caller's settle window. Rendered as `empty` rather than as a
-   * failure, because a mount that connected is not evidence that the server
+   * `serverName`s that are mounted but whose status handle does not report a
+   * connected generation with tools. Rendered as `empty` rather than as a
+   * failure, because an activated instance is not evidence that the server
    * exposes any tool.
    */
   readonly emptyNamespaces?: ReadonlySet<string>
@@ -108,26 +99,6 @@ export function sameMcpServerConfig(left: McpServerConfig, right: McpServerConfi
 }
 
 /**
- * Whether the live tool registry already owns one server's tool namespace.
- *
- * MCP tool names are `mcp__<serverName>__<rawName>`, normalized to
- * `[A-Za-z0-9_-]` and suffixed with 12 hex characters when the joined name is
- * too long or the raw name needs rewriting, so the test is a PREFIX match and
- * never an equality against a full name.
- *
- * @param serverName - the candidate namespace.
- * @param toolNames - every live tool name.
- * @returns true when at least one live tool is already in that namespace.
- */
-export function ownsMcpToolNamespace(serverName: string, toolNames: ReadonlySet<string>): boolean {
-  const prefix = `mcp__${serverName}__`
-  for (const name of toolNames) {
-    if (name.startsWith(prefix)) return true
-  }
-  return false
-}
-
-/**
  * Compute the mount plan that closes the gap between the document and the live
  * mounts, plus each entry's rendered state.
  *
@@ -135,7 +106,7 @@ export function ownsMcpToolNamespace(serverName: string, toolNames: ReadonlySet<
  * the MCP client's `serverName` reservation is per registration scope and a
  * replacement for a live name would otherwise be refused as a duplicate.
  *
- * @param input - the document, the live mounts, and the live tool names.
+ * @param input - the document, the live mounts, and the recorded failures.
  * @returns the plan the caller applies.
  */
 export function reconcile(input: ReconcileInput): ReconcilePlan {
@@ -154,7 +125,6 @@ export function reconcile(input: ReconcileInput): ReconcilePlan {
 
   const unmounting = new Set(toUnmount)
   const toMount: McpServerConfig[] = []
-  const mounting = new Set<string>()
   const claimed = new Set<string>()
 
   for (const entry of input.entries) {
@@ -174,21 +144,9 @@ export function reconcile(input: ReconcileInput): ReconcilePlan {
       continue
     }
     const live = input.mounted.get(serverName)
-    // A conflict is only real when the namespace belongs to somebody else. A
-    // mount of ours is being replaced by this very plan, so it is not one.
-    const foreign = !mounting.has(serverName)
-      && !unmounting.has(serverName)
-      && live === undefined
-      && ownsMcpToolNamespace(serverName, input.toolNames)
-    if (foreign) {
-      statuses.push({
-        id: entry.id,
-        serverName,
-        state: 'conflict',
-        reason: `a tool named mcp__${serverName}__… is already registered by another plugin or mount`,
-      })
-      continue
-    }
+    // No registry enumeration: rc.4 has no `tools.schemas()`, and a foreign
+    // definition in this namespace is refused by `ctx.tools.register` itself,
+    // which rolls the generation back and leaves the server `empty`.
     const config = resolveMcpServer(entry)
     if (live !== undefined && sameMcpServerConfig(live, config)) {
       statuses.push({
@@ -198,7 +156,6 @@ export function reconcile(input: ReconcileInput): ReconcilePlan {
       })
       continue
     }
-    mounting.add(serverName)
     if (live !== undefined && !unmounting.has(serverName)) toUnmount.push(serverName)
     toMount.push(config)
     statuses.push({ id: entry.id, serverName, state: 'mounted' })

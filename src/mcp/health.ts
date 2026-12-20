@@ -27,14 +27,16 @@ const PLUGIN_LABEL = 'dsh-project-context'
 /**
  * The text published as `detail`, per reason code.
  *
- * Allow-listed, never sanitized: only the two codes this module generates have
- * an entry, so `mount-threw` carries no `detail` at all and the raw mount error
- * — which can embed a credentialed URL or a `stdio` argument — has no path to
- * the route or to the browser.
+ * Allow-listed, never sanitized: only the codes the plugin itself generates
+ * have an entry, so `mount-threw` carries no `detail` at all and the raw mount
+ * error — which can embed a credentialed URL or a `stdio` argument — has no
+ * path to the route or to the browser. `cleanup-unconfirmed` publishes fixed
+ * text only; the close result's own `cleanupError` stays in the host log.
  */
 const DETAILS: Readonly<Record<McpDownReasonCode, string | undefined>> = {
   'no-tools-after-reconnect': 'no tools registered after reconnect',
   'remounts-exhausted': 'remount budget exhausted; the server stays down until a host restart',
+  'cleanup-unconfirmed': 'previous connection did not confirm cleanup; the server stays down until a host restart',
   'mount-threw': undefined,
 }
 
@@ -63,7 +65,7 @@ export interface HealthLoopOptions {
   /** How often {@link HealthLoop.start} ticks, in milliseconds. */
   readonly intervalMs: number
   /**
-   * Project liveness from the live registry, now.
+   * Project liveness from each mount's status handle, now.
    * @param exhausted - `serverName`s whose remount budget is already spent, so
    *   the projection can label them `remounts-exhausted`.
    */

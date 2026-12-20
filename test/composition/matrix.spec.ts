@@ -256,7 +256,9 @@ test('plugin unload removes both the tools and the catalog section from a live A
 
   await booted.prompt(agent, 'again')
   expect(toolNames(recordedRequests[1])).not.toContain('agent_analyst')
-  expect(systemText(recordedRequests[1])).not.toContain('Project-scoped subagents')
+  expect((recordedRequests[1]?.messages ?? []).some(message => message.role === 'system'
+    && (message.source as { sections?: Array<{ name: string; state: string }> }).sections
+      ?.some(section => section.name === 'project-agents:catalog' && section.state === 'retired') === true)).toBe(true)
 })
 
 test('Agent disposal removes that Agent\'s install and leaves the global scope clean', async () => {
@@ -265,11 +267,11 @@ test('Agent disposal removes that Agent\'s install and leaves the global scope c
   booted = await boot(NO_GLOBAL)
   const owned = await booted.createOwnedAgent('disposal', { cwd: project.root })
   await Promise.resolve()
-  expect(booted.ctx.tools.schemas(owned.agent).map(tool => tool.name)).toContain('agent_analyst')
+  expect(booted.ctx.tools.getAll(owned.agent).map(tool => tool.name)).toContain('agent_analyst')
 
   await owned.dispose()
 
-  expect(booted.ctx.tools.schemas().map(tool => tool.name)).not.toContain('agent_analyst')
+  expect(booted.ctx.tools.getAll().map(tool => tool.name)).not.toContain('agent_analyst')
 })
 
 test('a child Agent sees the tools its parent resolved', async () => {

@@ -93,6 +93,9 @@ importers:
       '@deepseek-ai/dsh-session':
         specifier: link:../deepseek-harness/packages/core/session
         version: link:../deepseek-harness/packages/core/session
+      '@deepseek-ai/dsh-session-data-persisted':
+        specifier: link:../deepseek-harness/packages/session/session-data-persisted
+        version: link:../deepseek-harness/packages/session/session-data-persisted
       '@deepseek-ai/dsh-session-persistence':
         specifier: link:../deepseek-harness/packages/session/session-persistence
         version: link:../deepseek-harness/packages/session/session-persistence
@@ -102,6 +105,9 @@ importers:
       '@deepseek-ai/dsh-session-projection':
         specifier: link:../deepseek-harness/packages/session/session-projection
         version: link:../deepseek-harness/packages/session/session-projection
+      '@deepseek-ai/dsh-session-store':
+        specifier: link:../deepseek-harness/packages/core/session-store
+        version: link:../deepseek-harness/packages/core/session-store
       '@deepseek-ai/dsh-settings':
         specifier: link:../deepseek-harness/packages/settings/settings
         version: link:../deepseek-harness/packages/settings/settings
@@ -120,9 +126,12 @@ importers:
       '@deepseek-ai/dsh-system-prompt':
         specifier: link:../deepseek-harness/packages/core/system-prompt
         version: link:../deepseek-harness/packages/core/system-prompt
-      '@deepseek-ai/dsh-tool-executor-native':
-        specifier: link:../deepseek-harness/packages/core/tool-executor-native
-        version: link:../deepseek-harness/packages/core/tool-executor-native
+      '@deepseek-ai/dsh-tool-registry-native':
+        specifier: link:../deepseek-harness/packages/core/tool-registry-native
+        version: link:../deepseek-harness/packages/core/tool-registry-native
+      '@deepseek-ai/dsh-tool-registry-ptc':
+        specifier: link:../deepseek-harness/packages/core/tool-registry-ptc
+        version: link:../deepseek-harness/packages/core/tool-registry-ptc
       '@deepseek-ai/dsh-tool-subagent':
         specifier: link:../deepseek-harness/packages/subagent/tool-subagent
         version: link:../deepseek-harness/packages/subagent/tool-subagent

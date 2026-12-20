@@ -21,7 +21,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { SettingsSectionHooks } from '@deepseek-ai/dsh-settings'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
-import { renderIndexInjections, type IndexInjection } from '@deepseek-ai/dsh-host-webserver'
+import { renderIndexInjections, type IndexInjection, type WebAdmission, type WebAuthRequest } from '@deepseek-ai/dsh-host-webserver'
 import * as ProjectContext from '../../src/index.ts'
 import { MCP_HEALTH_DOM_ID, MCP_HEALTH_ROUTE } from '../../src/diagnostics.ts'
 import type { McpServerEntry } from '../../src/mcp/types.ts'
@@ -62,6 +62,14 @@ const STDIO_SECRET = 'super-secret-stdio-token'
 const STDIO_ARG_SECRET = 'super-secret-arg-value'
 const HTTP_SECRET = 'super-secret-header-value'
 const HTTP_URL = 'http://127.0.0.1:1/mcp?token=super-secret-url-value'
+
+/**
+ * The cookie this composition's admission accepts as an authenticated owner.
+ * rc.4 routes default to `auth: 'required'`, which the host answers through the
+ * `webserver/authorize` bail; the real admission lives in the connection
+ * plugin, which this composition does not mount.
+ */
+const OWNER_COOKIE = 'dsh-test-owner=1'
 
 /** How long the first tick's retry confirmation window may take, plus slack. */
 const TICK_TIMEOUT_MS = 25_000
@@ -117,6 +125,14 @@ async function boot(servers: readonly McpServerEntry[]): Promise<Booted> {
   disposers.push((await ctx.plugin(EntrySettings)).dispose)
   const config: Config = { globalAgentsDir: '/nonexistent', mcp: { servers } }
   disposers.push((await ctx.plugin(ProjectContext, config)).dispose)
+  // Admission: a request carrying the owner cookie is a live Peer, anything
+  // else is refused with 401, as the connection plugin answers a missing cookie.
+  const peer = { signal: new AbortController().signal } as unknown as NonNullable<Extract<WebAdmission, { kind: 'allow' }>['peer']>
+  ctx.on('webserver/authorize', (request: WebAuthRequest): WebAdmission => {
+    const headers = request.headers
+    const cookie = headers instanceof Headers ? headers.get('cookie') : headers.cookie
+    return String(cookie ?? '').includes(OWNER_COOKIE) ? { kind: 'allow', peer } : { kind: 'deny', status: 401 }
+  })
   // Port 0 asks the OS for a free port, so a parallel suite cannot collide.
   disposers.push((await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })).dispose)
 
@@ -127,7 +143,7 @@ async function boot(servers: readonly McpServerEntry[]): Promise<Booted> {
   }
   const url = `http://127.0.0.1:${String(ctx.webServer.port)}${MCP_HEALTH_ROUTE}`
   const health = async (): Promise<{ status: number; body: unknown }> => {
-    const response = await fetch(url, { headers: { accept: 'application/json' } })
+    const response = await fetch(url, { headers: { accept: 'application/json', cookie: OWNER_COOKIE } })
     return { status: response.status, body: await response.json() }
   }
   return {
@@ -196,7 +212,12 @@ describe('the plugin-owned route', () => {
 
   test('serves the route as a named exact path with no caching', async () => {
     const booted = await boot([])
-    const response = await fetch(`http://127.0.0.1:${String(booted.ctx.webServer.port)}${MCP_HEALTH_ROUTE}`)
+    const route = `http://127.0.0.1:${String(booted.ctx.webServer.port)}${MCP_HEALTH_ROUTE}`
+    // The route is pinned to `auth: 'required'`: no owner cookie, no payload.
+    const anonymous = await fetch(route)
+    expect(anonymous.status).toBe(401)
+    await anonymous.text()
+    const response = await fetch(route, { headers: { cookie: OWNER_COOKIE } })
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toContain('application/json')
     expect(response.headers.get('cache-control')).toBe('no-store')

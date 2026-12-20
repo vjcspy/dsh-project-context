@@ -1,10 +1,11 @@
 /**
- * Manager lifecycle: mount, edit, disable, remove, conflict, and empty server.
+ * Manager lifecycle: mount, edit, disable, remove, and empty server.
  *
- * The manager is driven against a real Cordis context with a stub MCP-client
- * plugin, so scope ownership, the `serverName`-keyed mount map, the tool
- * registry scan, the serialized passes and the failure containment all run the
- * way they do in the host. Only the connection is replaced:
+ * The manager is driven against a real Cordis context with a stub MCP host, so
+ * scope ownership, the `serverName`-keyed mount map, the serialized passes and
+ * the failure containment all run the way they do in the host. Only the
+ * connection is replaced: the stub host mounts a real plugin that registers one
+ * scope-owned tool, and exposes a controllable status handle and close result.
  * `@deepseek-ai/dsh-mcp-client` is proven unmocked in
  * `test/composition/mcp-mount.spec.ts`, which spawns a real MCP server over
  * stdio.
@@ -12,21 +13,22 @@
 
 import { describe, expect, test } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import z from '@deepseek-ai/schemastery'
+import type { McpCloseResult, McpConnectionStatus, McpConnectionStatusHandle } from '@deepseek-ai/dsh-mcp-client'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { createMcpManager, type McpManager } from '../../src/mcp/manager.ts'
+import type { McpHost } from '../../src/mcp/runtime.ts'
 import type { McpManagerConfig, McpServerEntry } from '../../src/mcp/types.ts'
 
-/** `serverName`s the stub client refuses to mount, and why. */
+/** `serverName`s the stub host refuses to activate, and why. */
 const refused = new Map<string, string>()
 
-/** Every mount the stub client accepted, in order. */
+/** Every mount the stub host activated, in order. */
 const accepted: string[] = []
-
-/** Config the stub accepts: one required field is enough to catch a mismatch. */
-const StubConfig = z.object({ serverName: z.string().required() })
 
 /** A registered definition that satisfies the tool registry's own contract. */
 function toolDefinition(name: string): unknown {
@@ -39,29 +41,89 @@ function toolDefinition(name: string): unknown {
   }
 }
 
-/** Stub stand-in for the MCP client plugin: one scope-owned tool per server. */
-const StubMcpClient = {
-  name: 'stub-mcp-client',
-  inject: ['tools'],
-  Config: StubConfig,
-  apply(ctx: Context, config: { serverName: string }): void {
-    const refusal = refused.get(config.serverName)
-    if (refusal !== undefined) throw new Error(refusal)
-    // Registered as an effect, exactly as the real client does through
-    // `syncTools`, so disposing the mount's scope unregisters the tool.
-    ctx.effect(() => {
-      const register = (ctx.get('tools') as { register(definition: unknown): () => void })
-      return register.register(toolDefinition(`mcp__${config.serverName}__probe`))
-    }, 'stub-mcp-client.tools')
-    accepted.push(config.serverName)
-  },
+/** What one stub host lets a spec control. */
+interface StubControls {
+  /** Register the probe tool on activation; off models a server that exposes nothing. */
+  readonly tools?: boolean
+  /** Count every activation. */
+  readonly counter?: { mounts: number }
+  /** Receives the unregister handle of each activation's tool. */
+  readonly held?: { unregister?: () => void }
+  /** The published status; omitted derives `connected` with the live tool count. */
+  readonly status?: (liveTools: number) => McpConnectionStatus
+  /** The close result `dispose()` resolves with; omitted confirms closure. */
+  readonly closure?: () => McpCloseResult | undefined
 }
 
-/** Boot a host with the real tool registry and prompt registry. */
+/**
+ * Stub stand-in for `McpClientHost`: one real plugin per mount, registering one
+ * scope-owned tool, plus a status handle and close result the spec controls.
+ * @param ctx - the context the stub mounts below, as the real host does.
+ * @param controls - per-host behaviour.
+ * @returns a host the manager mounts through.
+ */
+function stubHost(ctx: Context, controls: StubControls = {}): McpHost {
+  return {
+    mount(config) {
+      let liveTools = 0
+      const fiber = ctx.plugin({
+        name: 'stub-mcp-client',
+        inject: ['tools'],
+        apply(child: Context): void {
+          const refusal = refused.get(config.serverName)
+          if (refusal !== undefined) throw new Error(refusal)
+          if (controls.counter !== undefined) controls.counter.mounts += 1
+          if (controls.tools !== false) {
+            // Registered as an effect, exactly as the real client does through
+            // `syncTools`, so disposing the mount unregisters the tool.
+            child.effect(() => {
+              const tools = child.get('tools') as { register(definition: unknown): () => void }
+              const dispose = tools.register(toolDefinition(`mcp__${config.serverName}__probe`))
+              liveTools += 1
+              let done = false
+              const unregister = (): void => {
+                if (done) return
+                done = true
+                liveTools -= 1
+                dispose()
+              }
+              if (controls.held !== undefined) controls.held.unregister = unregister
+              return unregister
+            }, 'stub-mcp-client.tools')
+          }
+          accepted.push(config.serverName)
+        },
+      } as never)
+      const status: McpConnectionStatusHandle = {
+        current: () => controls.status?.(liveTools) ?? { state: 'connected', toolCount: liveTools, connectedAt: 0 },
+        closure: () => controls.closure?.() ?? { closeConfirmed: true },
+        onChange: () => () => {},
+        registers: () => false,
+      }
+      return {
+        ready: fiber.await().then(() => status),
+        dispose: async () => {
+          await fiber.dispose()
+          return controls.closure?.()
+        },
+      }
+    },
+  }
+}
+
+/**
+ * Boot a host with the real tool registry, its native root and the prompt
+ * registry. Since rc.4 the prompt registry injects `sessionProjections`, which
+ * injects `sessionData`, so both come first; without them `tools` never
+ * activates.
+ */
 async function bootHost(): Promise<Context> {
   const ctx = new Context()
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   // The default logger service prints every contained failure; the suite
   // asserts on reported state instead.
   const host = ctx as unknown as { logger: Record<string, unknown> }
@@ -92,23 +154,24 @@ function managerFor(ctx: Context, document: McpManagerConfig): McpManager {
     ctx,
     read: () => document,
     log: { warn: () => {} },
-    client: StubMcpClient as never,
+    host: stubHost(ctx),
   })
 }
 
 /**
  * Live tool names an Agent in this host would see.
  *
- * A per-scope mount is invisible to the registry's global view - the same
- * property that makes a scoped tool silently shadow an inherited one - so the
- * spec reads the registry through a scope, exactly as an Agent's own view does.
+ * Read through a scope key, exactly as an Agent's own view does: rc.4's
+ * `getAll` lists the entries of the root that scope selects, here the native
+ * root, which offers every registration the scope sees.
  */
 function scopedToolNames(ctx: Context): string[] {
   // Non-null: every caller boots the real `ToolRuntime`, and a missing registry
   // is a broken fixture rather than a state this spec is asserting about.
-  const tools = ctx.get('tools') as { schemas(scope?: unknown): { name: string }[] }
-  const probe = createScope(ctx, { probe: true })
-  return tools.schemas(probe.ctx).map(schema => schema.name)
+  const tools = ctx.get('tools') as { getAll(scope?: object): readonly { name: string }[] }
+  const key = { probe: true }
+  createScope(ctx, key)
+  return tools.getAll(key).map(tool => tool.name)
 }
 
 describe('MCP manager', () => {
@@ -131,26 +194,6 @@ describe('MCP manager', () => {
     document.servers = []
     await manager.reconcile()
     expect(manager.statuses()).toEqual([])
-    await manager.dispose()
-    await ctx.fiber.dispose()
-  })
-
-  test('a name another registration already owns is a conflict, not a mount', async () => {
-    const ctx = await bootHost()
-    // Registered on the registry as a bundle patch row or another runtime
-    // mount would be. A patch-file reader cannot see either; the registry can.
-    const tools = ctx.get('tools') as { register(definition: unknown): () => void }
-    const disposer = tools.register(toolDefinition('mcp__taken__already_there'))
-    const document: { servers: McpServerEntry[] } = { servers: [entry({ serverName: 'taken' })] }
-    const manager = managerFor(ctx, document)
-
-    await manager.reconcile()
-    expect(manager.mountedServerNames()).toEqual([])
-    const [status] = manager.statuses()
-    expect(status?.state).toBe('conflict')
-    expect(status?.reason).toContain('mcp__taken__')
-
-    disposer()
     await manager.dispose()
     await ctx.fiber.dispose()
   })
@@ -209,18 +252,12 @@ describe('MCP manager', () => {
     const ctx = await bootHost()
     // A server that connected but registered no tool: the silent-failure
     // symptom `failOnStartupError: false` and a rolled-back generation share.
-    const silent = {
-      name: 'silent-mcp-client',
-      inject: ['tools'],
-      Config: StubConfig,
-      apply: (): void => {},
-    }
     const document: { servers: McpServerEntry[] } = { servers: [entry({ serverName: 'alpha' })] }
     const manager = createMcpManager({
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: silent as never,
+      host: stubHost(ctx, { tools: false }),
     })
 
     await manager.reconcile()
@@ -246,19 +283,15 @@ describe('MCP manager', () => {
 })
 
 /**
- * A stub client whose tool registration is switched off, so a mount succeeds
+ * A stub host whose tool registration is switched off, so a mount succeeds
  * but the namespace stays empty — the shape of a server that connected and
  * exposes nothing, and of a remount that did not heal anything.
+ * @param ctx - the context the stub mounts below.
  * @param counter - mutable mount counter the spec asserts against.
- * @returns a plugin module shaped like `@deepseek-ai/dsh-mcp-client`.
+ * @returns a host shaped like `McpClientHost`.
  */
-function silentClient(counter: { mounts: number }): unknown {
-  return {
-    name: 'silent-mcp-client',
-    inject: ['tools'],
-    Config: StubConfig,
-    apply: (): void => { counter.mounts += 1 },
-  }
+function silentHost(ctx: Context, counter: { mounts: number }): McpHost {
+  return stubHost(ctx, { tools: false, counter })
 }
 
 /** Retry-window timings used by these cases: real, but 10× faster than production. */
@@ -271,25 +304,12 @@ describe('tick-time health projection', () => {
     // never touched, so `pass()` never runs again and the cached `statuses`
     // keeps saying `mounted` forever.
     const held: { unregister?: () => void } = {}
-    const flaky = {
-      name: 'flaky-mcp-client',
-      inject: ['tools'],
-      Config: StubConfig,
-      apply(ctx: Context, config: { serverName: string }): void {
-        ctx.effect(() => {
-          const register = (ctx.get('tools') as { register(definition: unknown): () => void })
-          const dispose = register.register(toolDefinition(`mcp__${config.serverName}__probe`))
-          held.unregister = dispose
-          return dispose
-        }, 'flaky-mcp-client.tools')
-      },
-    }
     const document: { servers: McpServerEntry[] } = { servers: [entry({ serverName: 'alpha' })] }
     const manager = createMcpManager({
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: flaky as never,
+      host: stubHost(ctx, { held }),
       retry: FAST_RETRY,
     })
 
@@ -308,15 +328,46 @@ describe('tick-time health projection', () => {
     await ctx.fiber.dispose()
   })
 
+  test('a soft-started server is ready but not connected, and health says so', async () => {
+    const ctx = await bootHost()
+    // `failOnStartupError: false`: activation finishes after a failed first
+    // attempt and the instance keeps reconnecting in the background.
+    const link: { status: McpConnectionStatus } = {
+      status: { state: 'reconnecting', attempt: 1, maxAttempts: Number.MAX_SAFE_INTEGER, nextRetryAtMs: 0, lastError: 'ECONNREFUSED' },
+    }
+    const document: { servers: McpServerEntry[] } = { servers: [entry({ serverName: 'alpha' })] }
+    const manager = createMcpManager({
+      ctx,
+      read: () => document,
+      log: { warn: () => {} },
+      host: stubHost(ctx, { tools: false, status: () => link.status }),
+      retry: FAST_RETRY,
+    })
+
+    await manager.reconcile()
+    // Ready: the instance activated and holds its mount…
+    expect(manager.mountedServerNames()).toEqual(['alpha'])
+    // …but it is not connected, so neither the card nor the health projection
+    // may report it working.
+    expect(manager.statuses().map(status => status.state)).toEqual(['empty'])
+    expect(manager.healthSnapshot()).toEqual([
+      { serverName: 'alpha', status: 'down', reasonCode: 'no-tools-after-reconnect' },
+    ])
+
+    // The background reconnect lands: the handle is read live, with no pass.
+    link.status = { state: 'connected', toolCount: 2, connectedAt: Date.now() }
+    expect(manager.healthSnapshot()).toEqual([{ serverName: 'alpha', status: 'ok' }])
+
+    await manager.dispose()
+    await ctx.fiber.dispose()
+  })
+
   test('the tri-state maps the structural states to ignored and a mount failure to mount-threw', async () => {
     const ctx = await bootHost()
     refused.set('broken', 'stub-mcp-client(broken): cannot spawn /nonexistent')
-    const tools = ctx.get('tools') as { register(definition: unknown): () => void }
-    const disposer = tools.register(toolDefinition('mcp__taken__already_there'))
     const document: { servers: McpServerEntry[] } = {
       servers: [
         entry({ serverName: 'off', enabled: false }),
-        entry({ serverName: 'taken' }),
         entry({ serverName: 'broken' }),
         entry({ serverName: 'fine' }),
       ],
@@ -326,10 +377,9 @@ describe('tick-time health projection', () => {
     try {
       await manager.reconcile()
       expect(manager.statuses().map(status => status.state))
-        .toEqual(['disabled', 'conflict', 'failed', 'mounted'])
+        .toEqual(['disabled', 'failed', 'mounted'])
       expect(manager.healthSnapshot()).toEqual([
         { serverName: 'off', status: 'ignored' },
-        { serverName: 'taken', status: 'ignored' },
         { serverName: 'broken', status: 'down', reasonCode: 'mount-threw' },
         { serverName: 'fine', status: 'ok' },
       ])
@@ -337,7 +387,6 @@ describe('tick-time health projection', () => {
       expect(JSON.stringify(manager.healthSnapshot())).not.toContain('cannot spawn')
     } finally {
       refused.clear()
-      disposer()
       await manager.dispose()
       await ctx.fiber.dispose()
     }
@@ -351,7 +400,7 @@ describe('tick-time health projection', () => {
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: silentClient(counter) as never,
+      host: silentHost(ctx, counter),
       retry: FAST_RETRY,
     })
 
@@ -408,7 +457,7 @@ describe('retryUnhealthy', () => {
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: silentClient(counter) as never,
+      host: silentHost(ctx, counter),
       retry: FAST_RETRY,
     })
 
@@ -456,7 +505,7 @@ describe('retryUnhealthy', () => {
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: silentClient(counter) as never,
+      host: silentHost(ctx, counter),
       retry: FAST_RETRY,
     })
 
@@ -485,7 +534,7 @@ describe('retryUnhealthy', () => {
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: silentClient(counter) as never,
+      host: silentHost(ctx, counter),
       // Deliberately long: only the abort can end this window early.
       retry: { confirmTimeoutMs: 60_000, confirmPollMs: 25 },
     })
@@ -511,7 +560,7 @@ describe('retryUnhealthy', () => {
       ctx,
       read: () => document,
       log: { warn: () => {} },
-      client: silentClient(counter) as never,
+      host: silentHost(ctx, counter),
       retry: FAST_RETRY,
     })
 
@@ -526,6 +575,47 @@ describe('retryUnhealthy', () => {
     // A silent remount plus nothing else: the second pass over an unchanged
     // document mounts nothing.
     expect(counter.mounts).toBe(1)
+
+    await manager.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  test('an unconfirmed cleanup blocks the replacement and reports down without spending the remount budget', async () => {
+    const ctx = await bootHost()
+    const counter = { mounts: 0 }
+    const closure: { result?: McpCloseResult } = {}
+    const document: { servers: McpServerEntry[] } = { servers: [entry({ serverName: 'alpha' })] }
+    const manager = createMcpManager({
+      ctx,
+      read: () => document,
+      log: { warn: () => {} },
+      host: stubHost(ctx, { tools: false, counter, closure: () => closure.result }),
+      retry: FAST_RETRY,
+    })
+
+    await manager.reconcile()
+    expect(counter.mounts).toBe(1)
+
+    // The evicted instance does not confirm its transport closure: a new
+    // instance started beside it could leave two processes for one server.
+    closure.result = { closeConfirmed: false }
+    expect(await manager.retryUnhealthy(['alpha'])).toEqual([])
+    expect(counter.mounts).toBe(1)
+    expect(manager.mountedServerNames()).toEqual([])
+    expect(manager.exhaustedServerNames()).toEqual([])
+    expect(manager.healthSnapshot()).toEqual([
+      { serverName: 'alpha', status: 'down', reasonCode: 'cleanup-unconfirmed' },
+    ])
+
+    // Terminal: neither a later tick nor a settings edit starts a replacement.
+    await manager.retryUnhealthy(['alpha'])
+    document.servers = [entry({ serverName: 'alpha', command: '/bin/other' })]
+    await manager.reconcile()
+    expect(counter.mounts).toBe(1)
+    expect(manager.exhaustedServerNames()).toEqual([])
+    expect(manager.healthSnapshot()).toEqual([
+      { serverName: 'alpha', status: 'down', reasonCode: 'cleanup-unconfirmed' },
+    ])
 
     await manager.dispose()
     await ctx.fiber.dispose()

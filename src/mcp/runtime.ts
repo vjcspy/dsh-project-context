@@ -1,69 +1,120 @@
 /**
- * Live mounting of MCP servers through `@deepseek-ai/dsh-mcp-client`.
+ * Live mounting of MCP servers through the `@deepseek-ai/dsh-mcp-client` host.
  *
- * The MCP client exposes no service, no registry and no lifecycle event, so
- * `ctx.plugin(McpClient, config)` is the ONLY way to add a server, and
- * disposing the returned fiber is the only way to remove one. Both are
- * effect-scoped, which is what makes enable, disable, add, edit and remove
- * live operations with no host restart and no file write.
+ * Since `dsh-v0.3.0-rc.4` the MCP client package exposes `McpClientHost`, the
+ * service a plugin that manages MCP servers creates for itself
+ * (`packages/mcp/mcp-client/src/host.ts:90`). `host.mount(config)` is the only
+ * way to add a server and the returned instance's `dispose()` the only way to
+ * remove one; the instance's `ready` resolves with an
+ * `McpConnectionStatusHandle` (`connected`, `toolCount`) once activation
+ * finished, which is how this plugin observes a server without enumerating the
+ * tool registry (rc.4 has no `tools.schemas()`).
  *
- * Each server is mounted on THIS plugin's own context, never in a scope of its
- * own: `mcp-client` registers every tool through the context it was mounted
- * on, and a scoped registration lands in a layer that only that scope and its
- * descendants can see. These servers are the deployment's, so every Agent must
- * see their tools — the global layer, exactly where a `cordis.yml` Loader entry
- * mounting `@deepseek-ai/dsh-mcp-client` lands. One fiber per server keeps
- * eviction independent and one server's failure contained.
+ * The host is created on THIS plugin's own context, never in a scope of its
+ * own: the instances it mounts run below that context and register every tool
+ * through it, and a scoped registration lands in a layer that only that scope
+ * and its descendants can see. These servers are the deployment's, so every
+ * Agent must see their tools: the global layer, exactly where a `cordis.yml`
+ * Loader entry mounting `@deepseek-ai/dsh-mcp-client` lands. One instance per
+ * server keeps eviction independent and one server's failure contained.
  *
  * @module dsh-project-context/mcp/runtime
  */
 
-import type { Context, Fiber } from '@deepseek-ai/cordis'
-import type { Config as McpClientConfig } from '@deepseek-ai/dsh-mcp-client'
-import * as McpClient from '@deepseek-ai/dsh-mcp-client'
+import type { Context } from '@deepseek-ai/cordis'
+import { McpClientHost } from '@deepseek-ai/dsh-mcp-client'
+import type {
+  Config as McpClientConfig,
+  McpCloseResult,
+  McpConnectionStatusHandle,
+  McpServerInstance,
+} from '@deepseek-ai/dsh-mcp-client'
 
 /** One resolved MCP client configuration, as the runtime mounts it. */
 export type McpServerConfig = McpClientConfig
 
-/** The mount path's teardown boundary for one mounted server. */
+/** One mounted server: its config and the status handle its activation resolved. */
 export interface MountedMcpServer {
   /** The config this mount was created from. */
   readonly config: McpServerConfig
-  /** Dispose the server's scope, disconnecting it and unregistering its tools. */
-  readonly dispose: () => Promise<void>
+  /**
+   * The instance's status handle. Its presence means `ready` resolved, which is
+   * NOT `connected`: with `failOnStartupError: false` an instance activates
+   * after a failed first attempt and keeps reconnecting in the background.
+   */
+  readonly status: McpConnectionStatusHandle
+}
+
+/** The mount surface this module needs from `McpClientHost`. */
+export interface McpHost {
+  /**
+   * Mount one server instance below the host.
+   * @param config - the resolved MCP client configuration.
+   * @returns the instance's activation and disposal.
+   */
+  mount(config: McpServerConfig): McpServerInstance
+}
+
+/**
+ * A mount whose activation was refused.
+ *
+ * Carries whether the disposal that followed the refusal confirmed cleanup: an
+ * unconfirmed one may have left a process behind, so the manager must not start
+ * a replacement over it.
+ */
+export class McpMountError extends Error {
+  /** Whether the cleanup after the refused activation confirmed closure. */
+  readonly cleanupConfirmed: boolean
+
+  /**
+   * @param cause - the activation failure.
+   * @param cleanupConfirmed - whether the follow-up disposal confirmed closure.
+   */
+  constructor(cause: unknown, cleanupConfirmed: boolean) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+    this.name = 'McpMountError'
+    this.cleanupConfirmed = cleanupConfirmed
+  }
 }
 
 /** Live mount/dispose of MCP servers for one host context. */
 export interface McpRuntime {
   /**
-   * Mount one server into its own scope.
+   * Mount one server and await its activation.
    * @param config - the resolved MCP client configuration.
-   * @returns the mount's teardown boundary.
-   * @throws {Error} when `mcp-client` refuses the configuration.
+   * @returns the mount and its status handle.
+   * @throws {McpMountError} when activation is refused; the instance has been disposed.
    */
   mount(config: McpServerConfig): Promise<MountedMcpServer>
-  /** Dispose one mounted server by name; a name with no mount is ignored. */
-  disposeServer(serverName: string): Promise<void>
+  /**
+   * Dispose one mounted server by name; a name with no mount is ignored.
+   * @returns the instance's latest cleanup result, or `undefined` when there was
+   *   no mount or activation never registered a connection generation.
+   * @throws when the instance's own disposal rejects.
+   */
+  disposeServer(serverName: string): Promise<McpCloseResult | undefined>
   /** Dispose every mount this runtime owns and wait for each teardown to settle. */
   dispose(): Promise<void>
 }
 
-/** The lifecycle surface this module needs from `@deepseek-ai/dsh-mcp-client`. */
-export interface McpClientModule {
-  /** Cordis plugin name. */
-  readonly name: string
-  /** The plugin body, mounted by {@link McpRuntime.mount}. */
-  readonly apply: (ctx: Context, config: McpServerConfig) => void | Promise<void>
-}
-
-/** Dependency seam: the MCP client plugin this runtime mounts. */
+/** Dependency seam: the MCP host this runtime mounts through. */
 export interface McpRuntimeOptions {
   /**
-   * The MCP client plugin to mount. Defaults to the real
-   * `@deepseek-ai/dsh-mcp-client`; an injected seam exists so a spec can drive
-   * the mount lifecycle without spawning a child process.
+   * The MCP host to mount through. Defaults to a real `McpClientHost` created
+   * on the owner context; an injected seam exists so a spec can drive the
+   * status handle and the close result without spawning a child process.
    */
-  readonly client?: McpClientModule
+  readonly host?: McpHost
+}
+
+/**
+ * Whether a disposal confirmed its cleanup.
+ * @param result - the instance's latest close result; `undefined` means no
+ *   connection generation was ever opened, so there is nothing to clean up.
+ * @returns true when transport closure is confirmed and no cleanup error was recorded.
+ */
+export function cleanupConfirmed(result: McpCloseResult | undefined): boolean {
+  return result === undefined || (result.closeConfirmed && result.cleanupError === undefined)
 }
 
 /**
@@ -76,23 +127,29 @@ export interface McpRuntimeOptions {
  * quiesced.
  *
  * @param ctx - the owner context (its dependency API is inherited by each mount).
- * @param options - the mount seam; omit to mount the real MCP client.
+ * @param options - the mount seam; omit to mount through the real MCP client host.
  * @returns the runtime.
  */
 export function createMcpRuntime(ctx: Context, options: McpRuntimeOptions = {}): McpRuntime {
-  const client = options.client ?? McpClient
-  const mounts = new Map<string, MountedMcpServer>()
+  // `isolate` gives the host its own `mcpClientHost` service scope, so this
+  // plugin's host never collides with another provider of that name; the
+  // instances still run below this plugin's own Fiber and its global layer.
+  const host: McpHost = options.host ?? new McpClientHost(ctx.isolate('mcpClientHost'))
+  const instances = new Map<string, { readonly config: McpServerConfig; readonly instance: McpServerInstance }>()
 
   const disposeAll = async (): Promise<void> => {
-    const live = [...mounts.values()]
-    mounts.clear()
-    for (const mounted of live.reverse()) {
+    const live = [...instances.values()]
+    instances.clear()
+    for (const { config, instance } of live.reverse()) {
       try {
-        await mounted.dispose()
+        const result = await instance.dispose()
+        if (!cleanupConfirmed(result)) {
+          ctx.logger.warn(`dsh-project-context: unmounting "${config.serverName}" did not confirm cleanup${result?.cleanupError === undefined ? '' : `: ${result.cleanupError}`}`)
+        }
       } catch (error: unknown) {
         // Teardown must not stop at the first refusal: the remaining servers
         // would stay connected with nothing left holding their handles.
-        ctx.logger.warn(`dsh-project-context: unmounting "${mounted.config.serverName}" failed: ${String(error)}`)
+        ctx.logger.warn(`dsh-project-context: unmounting "${config.serverName}" failed: ${String(error)}`)
       }
     }
   }
@@ -103,49 +160,36 @@ export function createMcpRuntime(ctx: Context, options: McpRuntimeOptions = {}):
 
   return {
     async mount(config) {
-      const pending = ctx.plugin(client as never, config as never)
+      const instance = host.mount(config)
+      let status: McpConnectionStatusHandle
       try {
-        // One server must never fail the whole pass: a bad command, a refused
-        // port or an unreachable endpoint is a per-server state the card
-        // renders, not a reason to skip the other servers.
-        await pending
+        // One server must never fail the whole pass: a refused activation is a
+        // per-server state the card renders, not a reason to skip the others.
+        status = await instance.ready
       } catch (error: unknown) {
-        await quiesce(pending)
-        throw error instanceof Error ? error : new Error(String(error))
+        let confirmed = false
+        try {
+          confirmed = cleanupConfirmed(await instance.dispose())
+        } catch (disposeError: unknown) {
+          ctx.logger.warn(`dsh-project-context: disposing the refused mount of "${config.serverName}" failed: ${String(disposeError)}`)
+        }
+        throw new McpMountError(error, confirmed)
       }
-      const mounted: MountedMcpServer = {
-        config,
-        dispose: async () => {
-          mounts.delete(config.serverName)
-          await quiesce(pending)
-        },
-      }
-      mounts.set(config.serverName, mounted)
-      return mounted
+      instances.set(config.serverName, { config, instance })
+      return { config, status }
     },
     async disposeServer(serverName) {
-      const mounted = mounts.get(serverName)
-      if (mounted === undefined) return
-      mounts.delete(serverName)
-      await mounted.dispose()
+      const mounted = instances.get(serverName)
+      if (mounted === undefined) return undefined
+      try {
+        return await mounted.instance.dispose()
+      } finally {
+        // Dropped only once the disposal settled, never before it.
+        instances.delete(serverName)
+      }
     },
     dispose: disposeAll,
   }
-}
-
-/**
- * Drive one mount fiber to quiescence.
- *
- * `dispose()` unloads the plugin and the transport it opened; `inertia` is the
- * in-flight teardown that unload started, and awaiting it is what makes the
- * returned promise mean "the child process is gone" rather than "unload was
- * requested".
- *
- * @param fiber - the mount's fiber, or the fiber-shaped promise `ctx.plugin()` returned.
- */
-async function quiesce(fiber: Fiber | (Fiber & PromiseLike<Fiber>)): Promise<void> {
-  await Promise.resolve(fiber.dispose())
-  while (fiber.inertia !== undefined) await fiber.inertia
 }
 
 /**
