@@ -47,6 +47,12 @@
  * provenance for that decision is read off the registered `definitionId`. See
  * `commands-install.ts`.
  *
+ * **Skill fallback.** A `skill` call for a name no provider knows is looked up
+ * under `<projectRoot>/agent/skills`. A unique match is registered for the
+ * calling Agent for the duration of that one call, and the first-party tool then
+ * decides as for any other skill, exclusions and invocation policy included.
+ * The skill never enters a catalog. See `skill-fallback.ts`.
+ *
  * @module dsh-project-context
  */
 
@@ -56,18 +62,20 @@ import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { PostToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 // Side-effect type imports: these declare the `tools`, `subagents`,
-// `systemPrompt` and `webserver/index-inject` seams this module reads.
+// `systemPrompt`, `workingDirectory` and `webserver/index-inject` seams this
+// module reads.
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import * as ToolSubagent from '@deepseek-ai/dsh-tool-subagent'
 import { resolveCommandBounds, scanCommands } from './commands-discovery.ts'
 import { installCommands, resolveCommands } from './commands-install.ts'
 import { agentPresetDefinition, capabilityRejection, decodePresetRows, delegationCapNotice, presetSelectable, renderCatalog, resolveAgents, toSubagentConfig } from './config-mapping.ts'
 import type { PresetPlugin } from './config-mapping.ts'
 import { capabilityOf, DiagnosticSink, errorsOf, forCapability, MCP_HEALTH_ROUTE, renderMcpHealthScript, renderReport, renderWebNotice, replaceCapability } from './diagnostics.ts'
-import { discover, resolveBounds } from './discovery.ts'
+import { discover, findProjectRoot, resolveBounds } from './discovery.ts'
 import { CircuitBreaker, lookupLinkedDocuments } from './linked-documents/backend.ts'
 import { absoluteReadPath, AweaveRootResolver, readPathOf, toResourcesRelPath } from './linked-documents/filter.ts'
 import { linkedDocumentsMessage, ReadPathSkips, renderLinkedDocuments } from './linked-documents/payload.ts'
@@ -90,6 +98,7 @@ import {
   syncRulesInbox,
   type RulesState,
 } from './rules-reconcile.ts'
+import { findProjectSkill, requestedSkillName, resolveSkillFallbackDirs, SKILL_FALLBACK_TIMEOUT_MS } from './skill-fallback.ts'
 import { mountSubagentRoutes } from './subagent-routes/index.ts'
 import type { Capability, Diagnostic, ResolvedAgent, ResourceBounds, Roster } from './types.ts'
 
@@ -193,6 +202,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   // and must not silently read as "enabled".
   const rulesEnabled = !Object.hasOwn(config, 'rules') || config.rules === true
   const commandsEnabled = !Object.hasOwn(config, 'commands') || config.commands === true
+  const skillFallbackEnabled = !Object.hasOwn(config, 'skillFallback') || config.skillFallback === true
+  const skillFallbackDirs = resolveSkillFallbackDirs(config)
   // Validate the managed servers before a settings write persists. The schema
   // covers shape and bounds; this hook adds the per-transport requirements it
   // cannot express. `fiber === ctx.fiber` scopes it to our entry, and it
@@ -799,6 +810,81 @@ export function apply(ctx: Context, config: Config = {}): void {
     breaker.clear()
     skips.clear()
   }, 'dsh-project-context.linkedDocuments()')
+
+  // ── skill fallback ───────────────────────────────────────────────────────
+  // The `skill` tool refuses an excluded name with the same error as an unknown
+  // one, so an error can never be turned into a success here. The skill is made
+  // known to the calling Agent BEFORE the tool runs, and the tool decides.
+
+  /**
+   * Register the project skill with this name for one Agent, when no provider
+   * knows the name.
+   * @param agent - the calling Agent.
+   * @param skillName - the exact name the call asks for.
+   * @param callSignal - the call's own cancellation.
+   * @returns the registration's disposer and the skill's file, or undefined when
+   *   the call must run as it is.
+   */
+  const registerProjectSkill = async (
+    agent: Agent,
+    skillName: string,
+    callSignal: AbortSignal,
+  ): Promise<{ dispose: () => void; path: string | undefined } | undefined> => {
+    // Read in the Agent's scope: a registration files into that Agent's own layer.
+    const skills = agent.ctx.get('skills')
+    const workingDirectory = ctx.get('workingDirectory')
+    const fs = ctx.get('fs')
+    if (skills === undefined || workingDirectory === undefined || fs === undefined) return undefined
+
+    /** The directory native lookup uses, when a complete lookup there does not know the name. */
+    const unknownIn = async (signal: AbortSignal): Promise<string | undefined> => {
+      if (workingDirectory.host(agent.session) !== undefined) return undefined
+      const cwd = await workingDirectory.ensure(agent, signal)
+      const known = await skills.snapshot({ cwd, scope: agent, signal })
+      return known.complete && !known.skills.some(skill => skill.name === skillName) ? cwd : undefined
+    }
+
+    const cwd = await unknownIn(callSignal)
+    const projectRoot = cwd === undefined ? undefined : findProjectRoot(cwd)
+    if (projectRoot === undefined) return undefined
+    const signal = AbortSignal.any([callSignal, AbortSignal.timeout(SKILL_FALLBACK_TIMEOUT_MS)])
+    const { skill, reason } = await findProjectSkill(ctx, fs, { name: skillName, projectRoot, dirs: skillFallbackDirs, signal })
+    if (skill === undefined) {
+      if (reason !== undefined) {
+        ctx.logger.warn(`dsh-project-context: skill "${skillName}" was not loaded from ${projectRoot}: ${reason}`)
+      }
+      return undefined
+    }
+    // A native skill published during the lookup wins.
+    if (await unknownIn(signal) !== cwd) return undefined
+    return { dispose: skills.register(skill), path: skill.path }
+  }
+
+  if (skillFallbackEnabled) {
+    ctx.on('tools/execute', async (exec, next) => {
+      const skillName = requestedSkillName(exec)
+      if (skillName === undefined || exec.agent === undefined) return next()
+      let registered: Awaited<ReturnType<typeof registerProjectSkill>>
+      try {
+        registered = await registerProjectSkill(exec.agent, skillName, exec.signal)
+      } catch (error: unknown) {
+        // A cancelled call is not a failure of the lookup.
+        if (!exec.signal.aborted) {
+          ctx.logger.warn(`dsh-project-context: skill fallback for "${skillName}" failed: ${String(error)}`)
+        }
+      }
+      if (registered === undefined) return next()
+      try {
+        const result = await next()
+        if (!result.isError) {
+          ctx.logger.info(`dsh-project-context: loaded skill "${skillName}" from ${String(registered.path)}`)
+        }
+        return result
+      } finally {
+        registered.dispose()
+      }
+    })
+  }
 
   // ── managed MCP servers ──────────────────────────────────────────────────
   // `config.mcp.servers` is the store of record — a volatile reference the

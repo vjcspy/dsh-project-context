@@ -111,6 +111,12 @@ importers:
       '@deepseek-ai/dsh-settings':
         specifier: link:../deepseek-harness/packages/settings/settings
         version: link:../deepseek-harness/packages/settings/settings
+      '@deepseek-ai/dsh-skill':
+        specifier: link:../deepseek-harness/packages/skill/skill
+        version: link:../deepseek-harness/packages/skill/skill
+      '@deepseek-ai/dsh-skill-filesystem':
+        specifier: link:../deepseek-harness/packages/skill/skill-filesystem
+        version: link:../deepseek-harness/packages/skill/skill-filesystem
       '@deepseek-ai/dsh-subagent':
         specifier: link:../deepseek-harness/packages/subagent/subagent
         version: link:../deepseek-harness/packages/subagent/subagent
@@ -141,6 +147,9 @@ importers:
       '@deepseek-ai/dsh-util-values':
         specifier: link:../deepseek-harness/packages/util/values
         version: link:../deepseek-harness/packages/util/values
+      '@deepseek-ai/dsh-working-directory':
+        specifier: link:../deepseek-harness/packages/session/working-directory
+        version: link:../deepseek-harness/packages/session/working-directory
       '@deepseek-ai/schemastery':
         specifier: link:../deepseek-harness/vendor/schemastery
         version: link:../deepseek-harness/vendor/schemastery

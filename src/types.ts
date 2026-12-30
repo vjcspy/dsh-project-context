@@ -357,6 +357,17 @@ export interface Config {
    */
   readonly commandsSubdir?: string
   /**
+   * Let the `skill` tool load a skill that is in no catalog from
+   * {@link skillFallbackDirs}, by its exact name; default `true` (on).
+   */
+  readonly skillFallback?: boolean
+  /**
+   * Folders of the skill fallback, relative to the project root. Each one holds
+   * `<skill>/SKILL.md` or `<owner>/<skill>/SKILL.md`. Defaults to
+   * `['agent/skills']`; an absolute path or `..` is rejected at load.
+   */
+  readonly skillFallbackDirs?: readonly string[]
+  /**
    * Managed MCP servers, as the Loader resolves them. `servers` is a VOLATILE
    * reference: the settings form edits `mcp.servers` and the Loader commits the
    * new list into this reference without remounting the plugin. Defaults to an

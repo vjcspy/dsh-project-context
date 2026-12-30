@@ -12,6 +12,8 @@ harness**.
 - Drop `brainstorm.md` into `<repo>/.dsh/commands/`, and `/brainstorm` becomes
   an Agent-scoped DSH slash command in that repo — the filename is the command
   name, the body is its prompt.
+- Keep a skill in `<repo>/agent/skills/<owner>/<skill>/SKILL.md`, and the
+  `skill` tool loads it by its exact name, although no catalog lists it.
 
 This plugin **registers no tool of its own**. For agents it mounts first-party
 `@deepseek-ai/dsh-tool-subagent` instances into each Agent's context scope, so
@@ -571,6 +573,64 @@ neither bundle patches nor runtime mounts.
   this plugin — a profile without the plugin sees no MCP servers at all.
 - **Removing a server disposes its scope**, which disconnects it; a server that
   does not exit on transport close may linger as an orphan process.
+
+***
+
+# Part 5 — Skill fallback
+
+DSH lists and loads the skills in `.agents/skills` and `.dsh/skills`. A project
+can keep many more skills in `agent/skills` without listing them. When the
+`skill` tool is called with a name that no skill provider knows, the plugin looks
+the name up there, so an Agent that met the skill in its context can load it.
+
+The plugin does not load the skill itself. It registers the skill for the calling
+Agent, lets the first-party `skill` tool run once, and removes the registration.
+The tool therefore decides as for every other skill: `excludedSkills` and
+`disable-model-invocation` apply, and the result looks the same. Every other call
+returns exactly what it returned without the plugin, including the text of the
+error.
+
+## What is searched
+
+`<projectRoot>/<dir>/<skill>/SKILL.md` and
+`<projectRoot>/<dir>/<owner>/<skill>/SKILL.md` for each configured `<dir>`.
+`projectRoot` is the nearest ancestor of the Session's current working directory
+that holds `.git`. The files are read by DSH's own skill reader, so the
+front-matter rules are the same as in `.agents/skills`.
+
+| Case | Result |
+| --- | --- |
+| Exactly one skill has the name | loaded, one `info` log line |
+| Two or more skills have the name | the original error, one `warn` log line with all paths |
+| No skill has the name, or only a folder is called like that | the original error |
+| `disable-model-invocation: true`, or invalid front-matter | the original error |
+| A single `*.md` file directly in a skill folder | never read |
+| A link that leaves the project | never read |
+| A folder that cannot be read | the original error, because uniqueness is not established |
+| A non-local execution host is selected | the original error |
+
+## Limits
+
+- **5 seconds** per lookup, together with the call's own cancellation.
+- **16 MB** read per lookup. The size of a file is checked before it is opened.
+- There is no cache: each call for a name no provider knows reads the folders again.
+- **Precedence gap.** The absence of a native skill is checked again directly
+  before the registration. A native skill with the same name that appears after
+  that check, and before the tool's own lookup, is shadowed for that one call.
+- While the call runs, the skill is in the calling Agent's own registry layer.
+  No other Agent sees it. An Agent that builds its catalog in the same
+  milliseconds may have to repeat its discovery.
+
+**The skill switch in the Aweave dashboard controls the catalog, not this
+fallback.** A skill that is switched off there can still be loaded by an Agent
+that knows its exact name. `skillFallback: false` turns that off.
+
+## Skill fallback entry configuration
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `skillFallback` | `true` | Set `false` to disable the fallback entirely. |
+| `skillFallbackDirs` | `['agent/skills']` | Skill folders, relative to the project root. An absolute path or `..` is rejected at load. |
 
 ***
 
