@@ -249,6 +249,20 @@ every pending message whose kind is `agent-instructions`, so sharing that kind
 would let the two plugins delete each other's input. The kind says nothing to
 the model; the preamble does.
 
+## Delivery after a compaction
+
+A compaction replaces the start of the conversation with a summary, and the
+rules message is part of what it removes. On every step the plugin therefore
+compares the current rules with the newest `project-rules` message **still
+visible** in the conversation, and sends the snapshot again, once, when it is
+gone. This covers every way a message can disappear, and it never starts a
+request of its own.
+
+**Limit: the retry after a context overflow.** When a request fails because the
+context is too large, the host compacts and repeats that request inside the same
+step, without a new `agent/pre-step`. That one request carries neither the rules
+nor `AGENTS.md`. The next step carries both.
+
 ## Change detection
 
 Contents are **digested on every reconciliation**. A `(path, size, mtime)`
@@ -272,7 +286,9 @@ own contract, and the two negative states are handled differently:
 
 Collapsing the two would let a transient permission error permanently
 deactivate a safety rule that was never deleted. On the very *first* load there
-is no last-good value, so an unreadable file is diagnosed and skipped.
+is no last-good value, so an unreadable file is diagnosed and skipped. When the
+directory is `unavailable` and a compaction has removed the snapshot, the
+last-good snapshot is sent again.
 
 ## Bounds
 

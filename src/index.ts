@@ -82,10 +82,10 @@ import { resolveRuleBounds, scanRules } from './rules-discovery.ts'
 import type { Config } from './schema.ts'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import {
+  currentRulesState,
   dropPendingRules,
-  emptyRulesState,
+  isProjectRules,
   reconcileRules,
-  recoverStateFromHistory,
   sameRulesPayload,
   syncRulesInbox,
   type RulesState,
@@ -614,20 +614,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   const rulesStates = new WeakMap<Agent, RulesState>()
 
   /**
-   * Resolve the state this Agent should reconcile against.
+   * Resolve the state this Agent should reconcile against, on every step.
    *
-   * A cold in-memory cache does NOT mean a cold session: after a resume, a
-   * fork or a plugin reload the transcript may already carry snapshots the
-   * model has read. Recovering from history is what stops a resume from
-   * re-delivering rules the model already has.
+   * The surface decides what is delivered, never the in-memory cache alone. A
+   * cold cache does NOT mean a cold session: after a resume, a fork or a plugin
+   * reload the model may already see a snapshot, which must not be sent again.
+   * A warm cache does not mean the snapshot is still there: a compaction
+   * removes it, and it must be sent again.
    */
-  const rulesStateFor = (agent: Agent, claimed: readonly UserMessage[]): RulesState => {
-    const known = rulesStates.get(agent)
-    if (known !== undefined) return known
-    const recovered = recoverStateFromHistory(agent, claimed) ?? emptyRulesState()
-    rulesStates.set(agent, recovered)
-    return recovered
-  }
+  const rulesStateFor = (agent: Agent, queued: UserMessage | undefined): RulesState => (
+    currentRulesState(agent, rulesStates.get(agent), queued)
+  )
 
   if (rulesEnabled) {
     ctx.on('agent/pre-step', async (
@@ -644,8 +641,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       const sink = new DiagnosticSink()
       const cwd = agent.session.header.cwd ?? config.fallbackCwd ?? process.cwd()
       const scan = scanRules(cwd, config, bounds, sink)
-      const state = rulesStateFor(agent, messages)
+      const batch = decision.kind === 'reject' ? messages : decision.messages
+      const state = rulesStateFor(agent, batch.findLast(isProjectRules))
       const outcome = reconcileRules(scan, state, bounds, sink)
+      rulesStates.set(agent, { ...state, retained: outcome.next.retained })
 
       const diagnostics = sink.drain()
       if (diagnostics.length > 0) {
@@ -676,20 +675,20 @@ export function apply(ctx: Context, config: Config = {}): void {
       // A proceeding step settles the pending snapshot: it either enters below
       // or its payload is already covered by the batch.
       dropPendingRules(agent)
-      if (desired === undefined) return decision
-      if (decision.messages.some(message => sameRulesPayload(message, desired))) {
-        rulesStates.set(agent, outcome.next)
-        return decision
-      }
+      // Nothing was observed and nothing is due, so a queued copy cannot be judged stale.
+      if (desired === undefined && scan.directoryObservation === 'unavailable') return decision
+      // A copy queued by an earlier rejected or empty step enters only when it
+      // is exactly what is due now.
+      const reusable = desired && decision.messages.find(message => sameRulesPayload(message, desired))
+      const kept = decision.messages.filter(message => message === reusable || !isProjectRules(message))
+      if (desired === undefined) return { ...decision, messages: kept }
+      // Committed only now, because only now does the snapshot enter a request.
+      rulesStates.set(agent, outcome.next)
+      if (reusable !== undefined) return { ...decision, messages: kept }
       // Right after the claimed batch, so the direct prompt precedes the rules
       // and the driver-appended runtime context follows them.
-      const lastClaimedIndex = decision.messages.findLastIndex(message => messages.includes(message))
-      const entered = decision.messages.toSpliced(lastClaimedIndex + 1, 0, desired)
-      // Committed only now, because only now has the model actually been shown
-      // the snapshot. An `unavailable` observation never advances the retained
-      // content for the unobserved scope, so the next step re-reads it.
-      rulesStates.set(agent, outcome.next)
-      return { ...decision, messages: entered }
+      const lastClaimedIndex = kept.findLastIndex(message => messages.includes(message))
+      return { ...decision, messages: kept.toSpliced(lastClaimedIndex + 1, 0, desired) }
     })
   }
 
