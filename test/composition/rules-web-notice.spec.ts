@@ -41,6 +41,7 @@ import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepse
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { renderIndexInjections, type IndexInjection } from '@deepseek-ai/dsh-host-webserver'
+import { createAgent } from './harness.ts'
 import * as ProjectContext from '../../src/index.ts'
 import { noticeDomId, renderWebNotice } from '../../src/diagnostics.ts'
 import type { Diagnostic } from '../../src/types.ts'
@@ -128,7 +129,8 @@ async function boot(
     root,
     injections,
     servedIndex: () => renderIndexInjections(INDEX_HTML, injections()),
-    createAgent: id => ctx.agentLoop.create(
+    createAgent: id => createAgent(
+      ctx,
       SessionId(id),
       { provider: 'mock', model: 'mock' },
       { cwd: root },

@@ -32,7 +32,7 @@ import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import * as AgentInstructions from '@deepseek-ai/dsh-agent-instructions'
 import FsLocal from '@deepseek-ai/dsh-fs-local'
-import { mountDelegationDependencies } from './harness.ts'
+import { createAgent, mountDelegationDependencies } from './harness.ts'
 import * as ProjectContext from '../../src/index.ts'
 import type { Config } from '../../src/types.ts'
 
@@ -143,7 +143,8 @@ async function boot(
   disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
   return {
     ctx,
-    createAgent: (id, cwd) => ctx.agentLoop.create(
+    createAgent: (id, cwd) => createAgent(
+      ctx,
       SessionId(id),
       { provider: 'mock', model: 'mock' },
       cwd === undefined ? {} : { cwd },
@@ -516,7 +517,7 @@ describe('reload and recovery', () => {
     ctx.llm.registerAdapter(['mock'], new ProbeAdapter())
     const fiber = await ctx.plugin(ProjectContext, {})
     disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
-    const agent = await ctx.agentLoop.create(SessionId('rules-dispose'), { provider: 'mock', model: 'mock' }, { cwd: p.root })
+    const agent = await createAgent(ctx, SessionId('rules-dispose'), { provider: 'mock', model: 'mock' }, { cwd: p.root })
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'one' }], source: { kind: 'user' } }))
     await agent.whenIdle()
     expect(ruleMessages(requests[0])).toHaveLength(1)
@@ -683,7 +684,8 @@ describe('reject and no-step turns', () => {
     })).dispose)
     disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
 
-    const agent = await ctx.agentLoop.create(
+    const agent = await createAgent(
+      ctx,
       SessionId('rules-reject'),
       { provider: 'mock', model: 'mock' },
       { cwd: p.root },

@@ -28,7 +28,7 @@ import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import * as SpawnProvider from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import * as AgentInstructions from '@deepseek-ai/dsh-agent-instructions'
 import FsLocal from '@deepseek-ai/dsh-fs-local'
-import { mountDelegationDependencies } from './harness.ts'
+import { createAgent, mountDelegationDependencies } from './harness.ts'
 import * as ProjectAgents from '../../src/index.ts'
 
 const requests: GenerateOptions[] = []
@@ -129,7 +129,8 @@ test('GATE 1: agent/created fires for child (spawned subagent) agents', async ()
     ? { kind: 'tool-call', name: 'agent_worker', args: { description: 'probe', prompt: 'do the thing' } }
     : { kind: 'text', text: 'done' })
 
-  const parent = await ctx.agentLoop.create(
+  const parent = await createAgent(
+    ctx,
     SessionId('phase1-parent'),
     { provider: 'mock', model: 'mock' },
     { cwd: project },
@@ -204,7 +205,8 @@ async function bootOrderProbe(probeFirst: boolean): Promise<string[]> {
   }
   disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
 
-  const agent = await ctx.agentLoop.create(
+  const agent = await createAgent(
+    ctx,
     SessionId(`phase1-order-${probeFirst ? 'probe-first' : 'instructions-first'}`),
     { provider: 'mock', model: 'mock' },
     { cwd: project },
@@ -254,7 +256,8 @@ test('GATE 2c: position is stable across repeated steps in one session', async (
   disposers.push((await ctx.plugin(orderProbePlugin({ marker: 'PROBE-MARKER' }))).dispose)
   disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
 
-  const agent = await ctx.agentLoop.create(
+  const agent = await createAgent(
+    ctx,
     SessionId('phase1-order-stable'),
     { provider: 'mock', model: 'mock' },
     { cwd: project },
@@ -287,7 +290,8 @@ test('GATE 3: a pre-step folding plugin works WITHOUT injecting sessionProjectio
   disposers.push((await ctx.plugin(orderProbePlugin({ marker: 'PROBE-MARKER' }))).dispose)
   disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
 
-  const agent = await ctx.agentLoop.create(
+  const agent = await createAgent(
+    ctx,
     SessionId('phase1-inject'),
     { provider: 'mock', model: 'mock' },
     { cwd: project },

@@ -13,7 +13,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Agent, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionId as sessionId } from '@deepseek-ai/dsh-session'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -103,6 +103,24 @@ export async function mountDelegationDependencies(ctx: Context): Promise<Delegat
       rmSync(sessionRoot, { recursive: true, force: true })
     },
   }
+}
+
+/**
+ * Create one Agent whose lifetime the composition's own disposal ends.
+ * @param ctx - the composition's root context.
+ * @param id - the Session and Agent identity.
+ * @param agentOptions - the model route.
+ * @param meta - Session header metadata, such as `cwd`.
+ * @returns the live Agent, without its owning handle.
+ */
+export async function createAgent(
+  ctx: Context,
+  id: SessionId,
+  agentOptions: NonNullable<CreateAgentOptions['agentOptions']>,
+  meta: NonNullable<CreateAgentOptions['meta']>,
+): Promise<Agent> {
+  const handle = await ctx.agents.create({ sessionId: id, agentOptions, meta })
+  return handle.agent
 }
 
 /** Every request this adapter was asked to stream, in order. */
@@ -285,7 +303,8 @@ export async function boot(
       })
       return { agent: handle.agent, dispose: () => handle.dispose() }
     },
-    createAgent: (id, cwd) => ctx.agentLoop.create(
+    createAgent: (id, cwd) => createAgent(
+      ctx,
       sessionId(id) as SessionId,
       { provider: 'mock', model: 'mock-model' },
       cwd === undefined ? {} : { cwd },

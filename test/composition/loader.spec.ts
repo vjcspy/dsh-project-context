@@ -33,7 +33,7 @@ import * as SpawnProvider from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import { FixtureWorkingDirectory } from './harness.ts'
+import { createAgent, FixtureWorkingDirectory } from './harness.ts'
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const builtEntry = join(packageRoot, 'lib', 'index.js')
@@ -157,7 +157,8 @@ test('the built plugin composes through a real cordis.yml and reaches the first 
   expect(unloaded).toEqual([])
 
   context.llm.registerAdapter(['mock'], new ProbeAdapter())
-  const agent = await context.agentLoop.create(
+  const agent = await createAgent(
+    context,
     SessionId('loader-project-agents'),
     { provider: 'mock', model: 'mock' },
     { cwd: project },

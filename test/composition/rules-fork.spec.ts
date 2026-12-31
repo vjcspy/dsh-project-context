@@ -1,12 +1,14 @@
 /**
  * Fork inheritance for the project-rules snapshot.
  *
- * A forked child is SEEDED with the parent's completed-turn prefix — every
- * event up to and including the last `turn/end`
- * (`packages/subagent/subagent-fork-in-process/src/index.ts:47-54`), and the
- * provider declares `inheritsParentContext = true` (`:70`). So a snapshot the
- * parent already had admitted is present in the CHILD's own session log before
- * the child's first pre-step runs, and `recoverStateFromHistory` must find it.
+ * A forked child is SEEDED with every event of the parent up to, but not
+ * including, the step in progress
+ * (`packages/subagent/subagent/src/manager.ts`, `forkPoint`), and the provider
+ * declares `inheritsParentContext = true`
+ * (`packages/subagent/subagent-fork-in-process/src/index.ts`). So a snapshot an
+ * earlier step of the parent had admitted is present in the CHILD's own session
+ * log before the child's first pre-step runs, and `recoverStateFromHistory`
+ * must find it.
  *
  * **The decisive discriminator is message IDENTITY, not the digest.**
  * `snapshotDigest` is a pure function of the rendered text and the file
@@ -16,9 +18,9 @@
  * carries the parent's id, while `createUserMessage` mints a fresh one. Every
  * "did not duplicate" claim here rests on that.
  *
- * The fork is deliberately issued on a LATER turn. The seed ends at the last
- * `turn/end`, so a fork inside the very first turn inherits nothing and the
- * child correctly starts fresh — a separate case, covered at the end.
+ * The fork is deliberately issued on a LATER turn. The seed ends before the
+ * step in progress, so a fork inside the very first step inherits no snapshot
+ * and the child correctly starts fresh — a separate case, covered at the end.
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -35,7 +37,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import * as ForkProvider from '@deepseek-ai/dsh-subagent-fork-in-process'
 import { DiagnosticSink } from '../../src/diagnostics.ts'
-import { mountDelegationDependencies } from './harness.ts'
+import { createAgent, mountDelegationDependencies } from './harness.ts'
 import * as ProjectContext from '../../src/index.ts'
 import { DEFAULT_RULE_BOUNDS, digestOf } from '../../src/rules-discovery.ts'
 import { reconcileRules, recoverStateFromHistory } from '../../src/rules-reconcile.ts'
@@ -128,7 +130,8 @@ async function fixture(label: string, ruleBody: string): Promise<Fixture> {
   disposers.push((await ctx.plugin(ProjectContext, { globalAgentsDir: '/nonexistent' })).dispose)
   disposers.push((await ctx.plugin(AgentLoop, { agents: [] })).dispose)
 
-  const parent = await ctx.agentLoop.create(
+  const parent = await createAgent(
+    ctx,
     SessionId(`fork-parent-${label}`),
     { provider: 'mock', model: 'mock' },
     { cwd: root },
@@ -185,8 +188,8 @@ describe('fork inheritance', () => {
     const body = 'FORK INHERITED RULE BODY'
     const f = await fixture('inherit', body)
 
-    // Turn 1 completes: the snapshot is admitted and `turn/end` is recorded,
-    // which is what makes the fork seed non-empty.
+    // Turn 1 completes: the snapshot is admitted in a step that is over when
+    // the fork starts, which is what puts it into the fork seed.
     await f.prompt(f.parent, 'one')
     const parentMessage = rulesOf(requests[0])[0]
     expect(parentMessage).toBeDefined()
@@ -299,9 +302,10 @@ describe('fork inheritance', () => {
   }, 60_000)
 
   test('a child forked BEFORE any completed turn inherits nothing and correctly starts fresh', async () => {
-    // The seed ends at the last `turn/end`, so a fork inside the FIRST turn
-    // carries no history. The child must then deliver its own snapshot, which
-    // is not a duplicate: the model in that child has seen nothing.
+    // The seed ends before the step in progress, so a fork inside the FIRST
+    // step carries no snapshot: that step is the one that admits it. The child
+    // must then deliver its own, which is not a duplicate: the model in that
+    // child has seen none.
     const f = await fixture('fresh', 'FRESH FORK BODY')
     forkOnParentRequest(f.parent, 0)
     await f.prompt(f.parent, 'one')
