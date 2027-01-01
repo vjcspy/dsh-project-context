@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-context",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "dsh plugin: project-scoped context. Discovers markdown agent definitions under a project root and mounts them as first-party dsh-tool-subagent instances per Agent scope, loads markdown rule files from <projectRoot>/.dsh/rules into every Agent as a durable, self-superseding user message, and registers markdown command files from <projectRoot>/.dsh/commands as Agent-scoped DSH slash commands. Registers no tool of its own.",
   "type": "module",
   "main": "lib/index.js",

@@ -3,8 +3,9 @@
  *
  * The rendered text is byte-identical to what the Claude/Cursor hook injects
  * (`agent/hooks/linked-docs.mjs` and `renderLinkedDocumentsText` in
- * `workspace-memory`): the same `Linked documents (N):` header and the same
- * `- <path> — <name>: <description>` line. Two things deliberately differ, and
+ * `workspace-memory`): the same `Linked documents (N):` header, the same
+ * `- <path> — <name>: <description>` line and, when the backend sends one, its
+ * `notice` as the last line. Two things deliberately differ, and
  * both are plugin-local because neither transport exposes them:
  *
  * - descriptions are truncated to {@link MAX_DESCRIPTION_CHARS}, since the
@@ -22,7 +23,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type { LinkedDocumentsResult } from './backend.ts'
 
 /**
- * Plugin-local description cap. The header and the line format stay
+ * Plugin-local description cap. The header, the line format and the notice stay
  * byte-identical to the hook; only the description body is bounded.
  */
 export const MAX_DESCRIPTION_CHARS = 200
@@ -61,6 +62,7 @@ export function renderLinkedDocuments(result: LinkedDocumentsResult): string | u
   const lines = docs.map(
     doc => `- ${doc.path} — ${doc.name}: ${truncateDescription(doc.description)}`,
   )
+  if (result.notice) lines.push(result.notice)
   return [`Linked documents (${String(docs.length)}):`, ...lines].join('\n')
 }
 

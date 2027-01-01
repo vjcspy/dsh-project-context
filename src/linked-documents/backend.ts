@@ -62,6 +62,11 @@ export interface LinkedDocumentsResult {
   readonly linked_documents: readonly LinkedDocument[]
   readonly omitted: number
   /**
+   * The backend's ready-to-print line about directly linked documents that the
+   * cap dropped. Absent when none were dropped, or when the backend predates it.
+   */
+  readonly notice?: string
+  /**
    * Whether BOTH transports failed, as opposed to answering "nothing linked".
    * The distinction is the only input the circuit breaker has: an empty answer
    * from a live backend is a fact, while two failed transports are a symptom
@@ -147,9 +152,10 @@ export async function lookupLinkedDocuments(request: LookupRequest): Promise<Lin
 
 /**
  * Parse a backend payload into the result, or undefined when it does not carry
- * the documented `{linked_documents, omitted}` fields. A payload with an empty
- * document list is a valid answer, not a failure — the caller decides whether it
- * is worth recording as a success.
+ * the documented `{linked_documents, omitted}` fields. `notice` is optional and
+ * kept only as a string. A payload with an empty document list is a valid
+ * answer, not a failure — the caller decides whether it is worth recording as a
+ * success.
  */
 function parseResult(raw: string): LinkedDocumentsResult | undefined {
   let parsed: unknown
@@ -159,9 +165,10 @@ function parseResult(raw: string): LinkedDocumentsResult | undefined {
     return undefined
   }
   if (typeof parsed !== 'object' || parsed === null) return undefined
-  const { linked_documents: docs, omitted } = parsed as {
+  const { linked_documents: docs, omitted, notice } = parsed as {
     linked_documents?: unknown
     omitted?: unknown
+    notice?: unknown
   }
   if (!Array.isArray(docs)) return undefined
   const entries: LinkedDocument[] = []
@@ -179,7 +186,12 @@ function parseResult(raw: string): LinkedDocumentsResult | undefined {
       description: typeof description === 'string' ? description : '',
     })
   }
-  return { linked_documents: entries, omitted: typeof omitted === 'number' ? omitted : 0, transportFailed: false }
+  return {
+    linked_documents: entries,
+    omitted: typeof omitted === 'number' ? omitted : 0,
+    ...typeof notice === 'string' ? { notice } : {},
+    transportFailed: false,
+  }
 }
 
 /** Query parameters shared by both transports. */
